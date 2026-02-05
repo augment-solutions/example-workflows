@@ -1,0 +1,179 @@
+name: Direct Issue to PR
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  implement-direct:
+    name: Implement and Create PR
+    if: |
+      (github.event_name == 'issues' && github.event.label.name == 'auggieImplementDirect') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request == null &&
+       contains(github.event.comment.body, '/auggieImplementDirect'))
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Add reaction
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName === 'issue_comment') {
+              await github.rest.reactions.createForIssueComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: context.payload.comment.id,
+                content: 'rocket'
+              });
+            } else {
+              await github.rest.reactions.createForIssue({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                content: 'rocket'
+              });
+            }
+
+      - name: Add in-progress label
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              labels: ['auggie-in-progress']
+            });
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract issue details and comments
+        id: issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const title = issue.title;
+            const body = issue.body || '';
+            const number = issue.number;
+
+            core.setOutput('title', title);
+            core.setOutput('body', body);
+            core.setOutput('number', number);
+
+            // Fetch all comments for context
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: number,
+              per_page: 100
+            });
+
+            const commentsText = comments.data
+              .map(c => `**@${c.user.login}** (${c.created_at}):\n${c.body}`)
+              .join('\n\n---\n\n');
+
+            core.setOutput('comments', commentsText);
+
+            // Create branch name from issue title
+            const branchName = `auggie/issue-${number}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').substring(0, 50)}`;
+            core.setOutput('branch', branchName);
+
+      - name: Set up Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create feature branch
+        run: |
+          git checkout -b "${{ steps.issue.outputs.branch }}"
+
+      - name: Write instruction for Augment Agent
+        env:
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+          ISSUE_BODY: ${{ steps.issue.outputs.body }}
+          ISSUE_COMMENTS: ${{ steps.issue.outputs.comments }}
+          BRANCH_NAME: ${{ steps.issue.outputs.branch }}
+        run: |
+          cat > /tmp/auggie-instruction.md << 'INSTRUCTION_EOF'
+          You are implementing changes for issue #${ISSUE_NUMBER} and creating a Pull Request.
+
+          **Issue Title**: ${ISSUE_TITLE}
+
+          **Issue Description**:
+          ${ISSUE_BODY}
+
+          **Discussion Thread**:
+          ${ISSUE_COMMENTS}
+
+          **Branch**: ${BRANCH_NAME}
+
+          Your task:
+          1. Analyze the issue requirements and ALL comments for full context
+          2. Search the codebase for relevant files and patterns
+          3. Implement the required changes
+          4. Commit your changes with clear commit messages
+          5. Create a Pull Request
+
+          **If you can implement the changes**:
+          - Make the code changes
+          - Commit with message: "feat: [description] (fixes #${ISSUE_NUMBER})"
+          - Create a PR with:
+            - Title: "feat: ${ISSUE_TITLE}"
+            - Body including: "Closes #${ISSUE_NUMBER}"
+            - IMPORTANT: PR description MUST include: <!-- auggie-direct-pr -->
+          - After creating the PR, comment on issue #${ISSUE_NUMBER} with:
+            "✅ **PR Created**: #[PR_NUMBER] - [PR_URL]"
+
+          **If you need more information or cannot implement**:
+          - DO NOT create a PR
+          - Comment on issue #${ISSUE_NUMBER} with:
+            "⚠️ **Need More Information**
+
+            I need clarification on the following before implementing:
+            1. [Question 1]
+            2. [Question 2]
+
+            Please provide these details and re-run with `/auggieImplementDirect`"
+
+          IMPORTANT: Use the ENTIRE issue body and ALL comments for context.
+          IMPORTANT: If uncertain, ask questions rather than making assumptions.
+          INSTRUCTION_EOF
+
+          # Substitute environment variables
+          envsubst < /tmp/auggie-instruction.md > /tmp/auggie-instruction-final.md
+          mv /tmp/auggie-instruction-final.md /tmp/auggie-instruction.md
+
+      - name: Implement with Augment Agent
+        uses: augmentcode/augment-agent@v0
+        with:
+          augment_session_auth: ${{ secrets.AUGMENT_SESSION_AUTH }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          instruction_file: /tmp/auggie-instruction.md
+
+      - name: Update labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Remove in-progress label
+            await github.rest.issues.removeLabel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              name: 'auggie-in-progress'
+            }).catch(() => {});
+
+

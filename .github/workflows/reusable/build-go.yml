@@ -1,0 +1,121 @@
+name: Build & Test Go Service
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Name of the service to build'
+        required: true
+        type: string
+      service-path:
+        description: 'Path to the service directory'
+        required: true
+        type: string
+      go-version:
+        description: 'Go version to use'
+        required: false
+        type: string
+        default: '1.23'
+      run-tests:
+        description: 'Whether to run tests'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.service-path }}/go.sum
+      
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles(format('{0}/go.sum', inputs.service-path)) }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      
+      - name: Download dependencies
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📦 Downloading Go dependencies..."
+          go mod download
+          go mod verify
+      
+      - name: Run go fmt
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🎨 Checking code formatting..."
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "❌ Code is not formatted. Run 'go fmt ./...'"
+            gofmt -l .
+            exit 1
+          fi
+          echo "✅ Code is properly formatted"
+      
+      - name: Run go vet
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running go vet..."
+          go vet ./...
+      
+      - name: Run tests
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🧪 Running tests..."
+          go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+      
+      - name: Upload coverage
+        if: ${{ inputs.run-tests }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ inputs.service-path }}/coverage.out
+          flags: ${{ inputs.service-name }}
+          name: ${{ inputs.service-name }}
+          fail_ci_if_error: false
+      
+      - name: Build binary
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔨 Building Go binary..."
+          if [ -d "cmd" ]; then
+            go build -v -o bin/${{ inputs.service-name }} ./cmd/...
+          else
+            go build -v -o bin/${{ inputs.service-name }} .
+          fi
+          echo "✅ Build successful"
+      
+      - name: Summary
+        run: |
+          echo "### ✅ Go Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Service**: ${{ inputs.service-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Go Version**: ${{ inputs.go-version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tests**: ${{ inputs.run-tests && 'Passed ✅' || 'Skipped ⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build**: Success ✅" >> $GITHUB_STEP_SUMMARY
+
+# Future enhancements (commented for reference):
+# - name: Run golangci-lint
+#   uses: golangci/golangci-lint-action@v4
+#   with:
+#     version: latest
+#     working-directory: ${{ inputs.service-path }}
+#
+# - name: Security scan with gosec
+#   run: |
+#     go install github.com/securego/gosec/v2/cmd/gosec@latest
+#     gosec -fmt sarif -out gosec.sarif ./...
+

@@ -1,0 +1,130 @@
+name: 'Detect Changed Services'
+description: 'Detects which services have changed in the current commit or PR'
+author: 'Ecomm Stack Team'
+
+inputs:
+  base-ref:
+    description: 'Base reference for comparison (e.g., main, HEAD^)'
+    required: false
+    default: 'origin/main'
+  services-path:
+    description: 'Path to services directory'
+    required: false
+    default: 'services'
+
+outputs:
+  changed-services:
+    description: 'JSON array of changed services with metadata'
+    value: ${{ steps.detect.outputs.services }}
+  has-changes:
+    description: 'Whether any services changed'
+    value: ${{ steps.detect.outputs.has-changes }}
+  count:
+    description: 'Number of changed services'
+    value: ${{ steps.detect.outputs.count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Detect changed services
+      id: detect
+      shell: bash
+      run: |
+        set -euo pipefail
+        
+        echo "🔍 Detecting changed services..."
+        
+        # Fetch base branch for comparison
+        git fetch origin ${{ inputs.base-ref }} --depth=1 || true
+        
+        # Get list of changed files
+        if [ "${{ github.event_name }}" == "pull_request" ]; then
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" || git diff --name-only HEAD^ HEAD)
+        else
+          # For push events, compare with previous commit
+          CHANGED_FILES=$(git diff --name-only HEAD^ HEAD || echo "")
+        fi
+        
+        echo "Changed files:"
+        echo "$CHANGED_FILES"
+        
+        # Detect language for a service
+        detect_language() {
+          local service_path=$1
+          
+          if [ -f "$service_path/go.mod" ]; then
+            echo "go"
+          elif [ -f "$service_path/Cargo.toml" ]; then
+            echo "rust"
+          elif [ -f "$service_path/pom.xml" ]; then
+            echo "java"
+          elif [ -f "$service_path/package.json" ]; then
+            # Check if it's Next.js or regular Node.js
+            if grep -q "next" "$service_path/package.json" 2>/dev/null; then
+              echo "nextjs"
+            else
+              echo "node"
+            fi
+          elif [ -f "$service_path/requirements.txt" ] || [ -f "$service_path/pyproject.toml" ]; then
+            echo "python"
+          else
+            echo "unknown"
+          fi
+        }
+        
+        # Extract unique service directories from changed files
+        SERVICES_DIR="${{ inputs.services-path }}"
+        CHANGED_SERVICES=$(echo "$CHANGED_FILES" | grep "^$SERVICES_DIR/" | cut -d'/' -f2 | sort -u || echo "")
+        
+        # Build JSON array of changed services
+        SERVICES_JSON="[]"
+        COUNT=0
+        
+        for service in $CHANGED_SERVICES; do
+          SERVICE_PATH="$SERVICES_DIR/$service"
+          
+          # Skip if not a directory
+          if [ ! -d "$SERVICE_PATH" ]; then
+            continue
+          fi
+          
+          # Detect language
+          LANGUAGE=$(detect_language "$SERVICE_PATH")
+          
+          # Skip if language is unknown
+          if [ "$LANGUAGE" == "unknown" ]; then
+            echo "⚠️  Skipping $service (unknown language)"
+            continue
+          fi
+          
+          # Add to JSON array (use -c for compact output to avoid multiline issues)
+          SERVICE_JSON=$(jq -nc \
+            --arg name "$service" \
+            --arg path "$SERVICE_PATH" \
+            --arg language "$LANGUAGE" \
+            '{name: $name, path: $path, language: $language}')
+
+          SERVICES_JSON=$(echo "$SERVICES_JSON" | jq -c --argjson service "$SERVICE_JSON" '. += [$service]')
+          COUNT=$((COUNT + 1))
+          
+          echo "✅ Detected: $service (language: $LANGUAGE)"
+        done
+        
+        # Set outputs - use jq -c to ensure compact single-line JSON for GITHUB_OUTPUT
+        echo "services=$(echo "$SERVICES_JSON" | jq -c '.')" >> $GITHUB_OUTPUT
+        echo "count=$COUNT" >> $GITHUB_OUTPUT
+
+        if [ "$COUNT" -gt 0 ]; then
+          echo "has-changes=true" >> $GITHUB_OUTPUT
+          echo "📦 Found $COUNT changed service(s)"
+        else
+          echo "has-changes=false" >> $GITHUB_OUTPUT
+          echo "ℹ️  No service changes detected"
+        fi
+
+        # Pretty print for logs (not to GITHUB_OUTPUT)
+        echo "Services JSON:"
+        echo "$SERVICES_JSON" | jq -c '.'
+

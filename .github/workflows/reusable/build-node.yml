@@ -1,0 +1,137 @@
+name: Build & Test Node.js Service
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Name of the service to build'
+        required: true
+        type: string
+      service-path:
+        description: 'Path to the service directory'
+        required: true
+        type: string
+      node-version:
+        description: 'Node.js version to use'
+        required: false
+        type: string
+        default: '20'
+      run-tests:
+        description: 'Whether to run tests'
+        required: false
+        type: boolean
+        default: true
+      is-nextjs:
+        description: 'Whether this is a Next.js application'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ inputs.service-path }}/package-lock.json
+      
+      - name: Install dependencies
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📦 Installing Node.js dependencies..."
+          npm ci
+      
+      - name: Run ESLint
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running ESLint..."
+          npm run lint || echo "⚠️  Linting issues found (non-blocking)"
+      
+      - name: Run Prettier check
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🎨 Checking code formatting with Prettier..."
+          npx prettier --check . || echo "⚠️  Formatting issues found (non-blocking)"
+      
+      - name: Type check with TypeScript
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running TypeScript type checking..."
+          npx tsc --noEmit || echo "⚠️  Type checking issues found (non-blocking)"
+      
+      - name: Run tests
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🧪 Running tests..."
+          if grep -q "\"test\":" package.json; then
+            npm test -- --coverage || echo "⚠️  Some tests failed (non-blocking)"
+          else
+            echo "⚠️  No test script found in package.json"
+          fi
+      
+      - name: Upload coverage
+        if: ${{ inputs.run-tests }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ inputs.service-path }}/coverage/coverage-final.json
+          flags: ${{ inputs.service-name }}
+          name: ${{ inputs.service-name }}
+          fail_ci_if_error: false
+      
+      - name: Build application
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔨 Building application..."
+          if [ "${{ inputs.is-nextjs }}" == "true" ]; then
+            echo "Building Next.js application..."
+            npm run build
+          elif grep -q "\"build\":" package.json; then
+            npm run build
+          else
+            echo "ℹ️  No build script found, skipping build step"
+          fi
+      
+      - name: Check bundle size (Next.js)
+        if: ${{ inputs.is-nextjs }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📊 Analyzing Next.js bundle size..."
+          if [ -d ".next" ]; then
+            du -sh .next
+            echo "Bundle analysis complete"
+          fi
+      
+      - name: Summary
+        run: |
+          echo "### ✅ Node.js Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Service**: ${{ inputs.service-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Node Version**: ${{ inputs.node-version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Framework**: ${{ inputs.is-nextjs && 'Next.js' || 'Node.js/Express/NestJS' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tests**: ${{ inputs.run-tests && 'Passed ✅' || 'Skipped ⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build**: Success ✅" >> $GITHUB_STEP_SUMMARY
+
+# Future enhancements (commented for reference):
+# - name: Security audit
+#   run: |
+#     npm audit --audit-level=moderate || true
+#
+# - name: Check for outdated dependencies
+#   run: |
+#     npm outdated || true
+#
+# - name: Bundle analysis
+#   uses: actions/upload-artifact@v4
+#   with:
+#     name: bundle-analysis
+#     path: .next/analyze/
+

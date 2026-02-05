@@ -1,0 +1,485 @@
+name: Deploy to Production
+
+on:
+  # Automatic deployment when manifest creation completes successfully
+  workflow_run:
+    workflows: ["Create Deployment Manifest"]
+    types:
+      - completed
+    branches:
+      - main
+
+  # Manual deployment with custom options
+  workflow_dispatch:
+    inputs:
+      services:
+        description: 'Services to deploy (comma-separated, or "all")'
+        required: false
+        default: 'all'
+      image-tag:
+        description: 'Image tag to deploy (leave empty to auto-detect from latest manifest)'
+        required: false
+      source-branch:
+        description: 'Source branch to deploy from (default: main)'
+        required: false
+        default: 'main'
+      deployment-strategy:
+        description: 'Deployment strategy'
+        required: false
+        type: choice
+        options:
+          - rolling
+          - blue-green
+          - canary
+        default: rolling
+
+env:
+  GKE_CLUSTER: ecomm-stack
+  GKE_REGION: us-central1
+  NAMESPACE: production
+  REGISTRY: us-central1-docker.pkg.dev
+  PROJECT_ID: sa-sandbox-485100
+  REPOSITORY: ecomm-stack-images
+
+jobs:
+  validate:
+    name: Validate Deployment
+    runs-on: ubuntu-latest
+    # Run if CI succeeded (for workflow_run) or always for manual dispatch
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
+      actions: read  # Needed to list workflow runs and download artifacts
+    outputs:
+      image-tag: ${{ steps.determine-tag.outputs.tag }}
+      services: ${{ steps.determine-services.outputs.services }}
+      manifest-run-id: ${{ steps.find-manifest.outputs.run-id }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.source-branch || 'main' }}
+
+      - name: Find latest successful manifest
+        id: find-manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "🔍 Finding latest successful manifest creation workflow..."
+
+          # Get the latest successful "Create Deployment Manifest" workflow run
+          MANIFEST_RUN=$(gh run list \
+            --workflow="create-deployment-manifest.yml" \
+            --branch=main \
+            --status=success \
+            --limit=1 \
+            --json databaseId,headSha,headBranch,conclusion \
+            --jq '.[0]')
+
+          if [ -z "$MANIFEST_RUN" ] || [ "$MANIFEST_RUN" == "null" ]; then
+            echo "❌ No successful manifest creation found"
+            echo "Please run the CI pipeline first to create a deployment manifest"
+            exit 1
+          fi
+
+          RUN_ID=$(echo "$MANIFEST_RUN" | jq -r '.databaseId')
+          COMMIT_SHA=$(echo "$MANIFEST_RUN" | jq -r '.headSha')
+          BRANCH=$(echo "$MANIFEST_RUN" | jq -r '.headBranch')
+
+          echo "run-id=$RUN_ID" >> $GITHUB_OUTPUT
+          echo "commit-sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+
+          echo "✅ Found manifest from run #$RUN_ID"
+          echo "   Commit: $COMMIT_SHA"
+          echo "   Branch: $BRANCH"
+
+      - name: Determine image tag
+        id: determine-tag
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            # Auto-deployment: use commit SHA from the triggering workflow
+            COMMIT_SHA="${{ github.event.workflow_run.head_sha }}"
+            BRANCH="${{ github.event.workflow_run.head_branch }}"
+            TAG="${BRANCH}-${COMMIT_SHA:0:7}"
+            echo "🤖 Auto-deployment triggered by CI workflow"
+            echo "Using image tag from CI build: $TAG"
+          elif [ -n "${{ github.event.inputs.image-tag }}" ]; then
+            # Manual deployment with specified tag
+            TAG="${{ github.event.inputs.image-tag }}"
+            echo "👤 Manual deployment with specified tag: $TAG"
+          else
+            # Manual deployment without tag: use latest manifest
+            COMMIT_SHA="${{ steps.find-manifest.outputs.commit-sha }}"
+            BRANCH="${{ steps.find-manifest.outputs.branch }}"
+            TAG="${BRANCH}-${COMMIT_SHA:0:7}"
+            echo "👤 Manual deployment using latest manifest"
+            echo "Auto-detected image tag: $TAG"
+          fi
+
+          # Validate tag is not "latest"
+          if [ "$TAG" == "latest" ]; then
+            echo "❌ ERROR: Cannot deploy 'latest' tag to production"
+            echo "Please specify a specific image tag (e.g., main-abc123)"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "✅ Image tag determined: $TAG"
+
+      - name: Determine services to deploy
+        id: determine-services
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            # Auto-deployment: deploy all services
+            echo "services=all" >> $GITHUB_OUTPUT
+            echo "🤖 Auto-deployment will deploy all services"
+          else
+            # Manual deployment: use specified services
+            SERVICES="${{ github.event.inputs.services || 'all' }}"
+            echo "services=$SERVICES" >> $GITHUB_OUTPUT
+            echo "👤 Manual deployment will deploy: $SERVICES"
+          fi
+
+      - name: Validation summary
+        run: |
+          echo "### ✅ Pre-deployment Validation" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployment Type**: ${{ github.event_name == 'workflow_run' && '🤖 Automatic' || '👤 Manual' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: \`${{ steps.determine-tag.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ steps.determine-services.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            echo "- **Triggered By**: CI workflow completion" >> $GITHUB_STEP_SUMMARY
+            echo "- **Commit**: ${{ github.event.workflow_run.head_sha }}" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Strategy**: ${{ github.event.inputs.deployment-strategy || 'rolling' }}" >> $GITHUB_STEP_SUMMARY
+            echo "- **Triggered By**: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+            if [ -n "${{ github.event.inputs.image-tag }}" ]; then
+              echo "- **Tag Source**: User-specified" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "- **Tag Source**: Auto-detected from manifest run #${{ steps.find-manifest.outputs.run-id }}" >> $GITHUB_STEP_SUMMARY
+            fi
+          fi
+
+  deploy:
+    name: Deploy to Production
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read  # Needed to download artifacts from other workflow runs
+    environment:
+      name: production
+      url: https://ecomm-stack.example.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download deployment manifest
+        id: manifest
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE_TAG="${{ needs.validate.outputs.image-tag }}"
+          MANIFEST_FILE="deployment-manifest-${IMAGE_TAG}.json"
+          MANIFEST_RUN_ID="${{ needs.validate.outputs.manifest-run-id }}"
+          ARTIFACT_NAME="deployment-manifest-${IMAGE_TAG}"
+
+          echo "📥 Downloading manifest from workflow run #$MANIFEST_RUN_ID..."
+          echo "   Artifact name: $ARTIFACT_NAME"
+
+          # Download artifact from the manifest creation workflow run
+          # The artifact name doesn't include .json extension, but the file inside does
+          if gh run download "$MANIFEST_RUN_ID" -n "$ARTIFACT_NAME" 2>/dev/null; then
+            echo "manifest-found=true" >> $GITHUB_OUTPUT
+            echo "✅ Manifest downloaded successfully"
+
+            # Show manifest summary
+            if [ -f "$MANIFEST_FILE" ]; then
+              echo "📋 Manifest contents:"
+              jq -r '.stats' "$MANIFEST_FILE" || true
+            fi
+          else
+            echo "manifest-found=false" >> $GITHUB_OUTPUT
+            echo "⚠️  Could not download manifest, will validate directly against registry"
+          fi
+      
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      
+      - name: Install gke-gcloud-auth-plugin
+        run: |
+          gcloud components install gke-gcloud-auth-plugin
+      
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }} \
+            --region=${{ env.GKE_REGION }} \
+            --project=${{ env.PROJECT_ID }}
+      
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+      
+      - name: Determine services to deploy
+        id: services
+        run: |
+          SERVICES_INPUT="${{ needs.validate.outputs.services }}"
+
+          if [ "$SERVICES_INPUT" == "all" ]; then
+            echo "Deploying all services"
+            SERVICES=$(ls -d infrastructure/kubernetes/services/*/ | xargs -n 1 basename)
+          else
+            echo "Deploying specific services: $SERVICES_INPUT"
+            SERVICES=$(echo "$SERVICES_INPUT" | tr ',' '\n')
+          fi
+
+          echo "services<<EOF" >> $GITHUB_OUTPUT
+          echo "$SERVICES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Validate images exist in registry
+        run: |
+          echo "🔍 Validating that all images exist in the registry..."
+          IMAGE_TAG="${{ needs.validate.outputs.image-tag }}"
+          MANIFEST_FILE="deployment-manifest-${IMAGE_TAG}.json"
+
+          # Services that are allowed to be missing (not yet built/deployed)
+          ALLOWED_MISSING="control-plane-ui event-store-service"
+
+          # Check if we have a deployment manifest
+          if [ -f "$MANIFEST_FILE" ]; then
+            echo "📋 Using deployment manifest for validation"
+
+            # Extract available services from manifest
+            AVAILABLE_SERVICES=$(jq -r '.services[]' "$MANIFEST_FILE")
+            MISSING_COUNT=$(jq -r '.stats.missing' "$MANIFEST_FILE")
+
+            if [ "$MISSING_COUNT" -gt 0 ]; then
+              echo "⚠️  Warning: Manifest indicates $MISSING_COUNT services are missing images (will be skipped)"
+            fi
+
+            # Validate requested services against manifest and filter out missing ones
+            DEPLOYABLE_SERVICES=""
+            echo "${{ steps.services.outputs.services }}" | while read -r service; do
+              if [ -n "$service" ]; then
+                if echo "$AVAILABLE_SERVICES" | grep -q "^${service}$"; then
+                  echo "✅ $service (from manifest)"
+                  echo "$service" >> /tmp/deployable_services.txt
+                else
+                  echo "⚠️  $service - no image available, skipping"
+                fi
+              fi
+            done
+          else
+            echo "⚠️  No deployment manifest found, validating directly against registry..."
+
+            echo "${{ steps.services.outputs.services }}" | while read -r service; do
+              if [ -n "$service" ]; then
+                echo "Checking image for $service..."
+                IMAGE_PATH="${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/$service:$IMAGE_TAG"
+
+                if ! gcloud artifacts docker images describe "$IMAGE_PATH" &>/dev/null; then
+                  # Check if this service is allowed to be missing
+                  if echo "$ALLOWED_MISSING" | grep -qw "$service"; then
+                    echo "⚠️  Image not found for $service (allowed to be missing, skipping)"
+                  else
+                    echo "❌ Image not found: $IMAGE_PATH"
+                    echo "$service" >> /tmp/missing_images.txt
+                  fi
+                else
+                  echo "✅ Image exists: $service:$IMAGE_TAG"
+                fi
+              fi
+            done
+          fi
+
+          if [ -f /tmp/missing_images.txt ]; then
+            echo ""
+            echo "❌ ERROR: The following services are missing images with tag '$IMAGE_TAG':"
+            cat /tmp/missing_images.txt
+            echo ""
+            echo "Please ensure all images are built before deploying."
+            echo "Run the build workflow first or use an existing image tag."
+            exit 1
+          fi
+
+          echo "✅ All images validated successfully"
+
+      - name: Create backup of current state
+        run: |
+          echo "📦 Creating backup of current deployments..."
+          mkdir -p backups
+          echo "${{ steps.services.outputs.services }}" | while read -r service; do
+            if [ -n "$service" ]; then
+              kubectl get deployment $service -n ${{ env.NAMESPACE }} -o yaml > backups/$service-backup.yaml || true
+            fi
+          done
+      
+      - name: Deploy services (Rolling Update)
+        if: ${{ github.event.inputs.deployment-strategy == 'rolling' || github.event_name == 'workflow_run' }}
+        run: |
+          IMAGE_TAG="${{ needs.validate.outputs.image-tag }}"
+
+          # Use a file to track failures (persists across subshells)
+          FAILED_SERVICES_FILE="/tmp/failed_services.txt"
+          ROLLBACK_FAILED_FILE="/tmp/rollback_failed.txt"
+          > "$FAILED_SERVICES_FILE"
+          > "$ROLLBACK_FAILED_FILE"
+
+          echo "${{ steps.services.outputs.services }}" | while read -r service; do
+            if [ -n "$service" ]; then
+              echo "🚀 Deploying $service to production (rolling update)..."
+
+              # Check if deployment exists first
+              if ! kubectl get deployment "$service" -n ${{ env.NAMESPACE }} &>/dev/null; then
+                echo "⚠️  Deployment $service not found, skipping"
+                continue
+              fi
+
+              # Update image tag
+              if ! kubectl set image deployment/$service \
+                $service=${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/$service:$IMAGE_TAG \
+                -n ${{ env.NAMESPACE }}; then
+                echo "❌ Failed to update image for $service"
+                echo "$service" >> "$FAILED_SERVICES_FILE"
+                continue
+              fi
+
+              # Wait for rollout with reduced timeout (3 minutes)
+              if ! kubectl rollout status deployment/$service \
+                -n ${{ env.NAMESPACE }} \
+                --timeout=3m; then
+                echo "❌ Rollout failed for $service"
+                echo "🔄 Rolling back..."
+                echo "$service" >> "$FAILED_SERVICES_FILE"
+
+                # Perform rollback
+                if kubectl rollout undo deployment/$service -n ${{ env.NAMESPACE }}; then
+                  echo "⏳ Waiting for rollback to complete..."
+                  if kubectl rollout status deployment/$service -n ${{ env.NAMESPACE }} --timeout=2m; then
+                    echo "✅ Rollback successful for $service"
+                  else
+                    echo "❌ Rollback verification failed for $service"
+                    echo "$service" >> "$ROLLBACK_FAILED_FILE"
+                  fi
+                else
+                  echo "❌ Rollback command failed for $service"
+                  echo "$service" >> "$ROLLBACK_FAILED_FILE"
+                fi
+              else
+                echo "✅ $service deployed successfully"
+              fi
+            fi
+          done
+
+          # Check for rollback failures (critical)
+          if [ -s "$ROLLBACK_FAILED_FILE" ]; then
+            echo ""
+            echo "🚨 CRITICAL: Rollback failed for the following services:"
+            cat "$ROLLBACK_FAILED_FILE"
+            echo ""
+            echo "These services may be in an inconsistent state. Manual intervention required!"
+            exit 1
+          fi
+
+          # Check for deployment failures
+          if [ -s "$FAILED_SERVICES_FILE" ]; then
+            echo ""
+            echo "❌ Deployment failed for the following services:"
+            cat "$FAILED_SERVICES_FILE"
+            echo ""
+            echo "All failed services have been rolled back to their previous versions."
+            exit 1
+          fi
+
+          echo "✅ All services deployed successfully"
+      
+      - name: Verify deployments
+        run: |
+          echo "### 📊 Production Deployment Status" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          kubectl get deployments -n ${{ env.NAMESPACE }}
+          kubectl get deployments -n ${{ env.NAMESPACE }} >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      
+      - name: Check pod health
+        run: |
+          echo "### 🏥 Pod Health Check" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          kubectl get pods -n ${{ env.NAMESPACE }}
+          kubectl get pods -n ${{ env.NAMESPACE }} >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "## ✅ Production Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: Production 🚀" >> $GITHUB_STEP_SUMMARY
+          echo "- **Cluster**: ${{ env.GKE_CLUSTER }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Namespace**: ${{ env.NAMESPACE }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: ${{ needs.validate.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ needs.validate.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Strategy**: ${{ github.event.inputs.deployment-strategy || 'rolling' }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### ✅ All services deployed successfully" >> $GITHUB_STEP_SUMMARY
+
+      - name: Deployment failure summary
+        if: failure()
+        run: |
+          echo "## ❌ Production Deployment Failed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: Production" >> $GITHUB_STEP_SUMMARY
+          echo "- **Cluster**: ${{ env.GKE_CLUSTER }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Namespace**: ${{ env.NAMESPACE }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: ${{ needs.validate.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ needs.validate.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Strategy**: ${{ github.event.inputs.deployment-strategy || 'rolling' }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f /tmp/missing_images.txt ]; then
+            echo "### ❌ Missing Images" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services are missing container images:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/missing_images.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ -f /tmp/failed_services.txt ]; then
+            echo "### ❌ Failed Deployments" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services failed to deploy (rolled back):" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/failed_services.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ -f /tmp/rollback_failed.txt ]; then
+            echo "### 🚨 CRITICAL: Rollback Failures" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services failed to rollback and may be in an inconsistent state:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/rollback_failed.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ **Manual intervention required immediately!**" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      # Slack notifications are handled by slack-failure-notify.yml workflow
+      # which triggers on workflow_run completion and includes "Fix with Auggie" button

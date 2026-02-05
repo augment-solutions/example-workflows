@@ -1,0 +1,144 @@
+name: Build & Test Rust Service
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Name of the service to build'
+        required: true
+        type: string
+      service-path:
+        description: 'Path to the service directory'
+        required: true
+        type: string
+      rust-version:
+        description: 'Rust version to use'
+        required: false
+        type: string
+        default: 'stable'
+      run-tests:
+        description: 'Whether to run tests'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-version }}
+          components: rustfmt, clippy
+      
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ inputs.service-path }}/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles(format('{0}/Cargo.lock', inputs.service-path)) }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      
+      - name: Install system dependencies
+        run: |
+          echo "📦 Installing system dependencies..."
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+      
+      - name: Check formatting with rustfmt
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🎨 Checking code formatting..."
+          cargo fmt -- --check || echo "⚠️  Formatting issues found (non-blocking)"
+      
+      - name: Run clippy (linter)
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running clippy..."
+          cargo clippy --all-targets --all-features -- -D warnings || echo "⚠️  Clippy warnings found (non-blocking)"
+      
+      - name: Build in debug mode
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔨 Building in debug mode..."
+          cargo build --verbose
+      
+      - name: Run tests
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🧪 Running tests..."
+          cargo test --verbose
+      
+      - name: Run tests with coverage
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📊 Running tests with coverage..."
+          cargo install cargo-tarpaulin || true
+          cargo tarpaulin --out Xml --output-dir . || echo "⚠️  Coverage generation failed (non-blocking)"
+      
+      - name: Upload coverage
+        if: ${{ inputs.run-tests }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ inputs.service-path }}/cobertura.xml
+          flags: ${{ inputs.service-name }}
+          name: ${{ inputs.service-name }}
+          fail_ci_if_error: false
+      
+      - name: Build in release mode
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🚀 Building in release mode..."
+          cargo build --release --verbose
+      
+      - name: Check binary size
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📊 Binary size:"
+          ls -lh target/release/${{ inputs.service-name }} || ls -lh target/release/* | head -5
+      
+      - name: Run cargo audit
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔒 Running security audit..."
+          cargo install cargo-audit || true
+          cargo audit || echo "⚠️  Security issues found (non-blocking)"
+      
+      - name: Summary
+        run: |
+          echo "### ✅ Rust Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Service**: ${{ inputs.service-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Rust Version**: ${{ inputs.rust-version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Framework**: Actix-web" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tests**: ${{ inputs.run-tests && 'Passed ✅' || 'Skipped ⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build**: Success ✅" >> $GITHUB_STEP_SUMMARY
+
+# Future enhancements (commented for reference):
+# - name: Run cargo-deny
+#   run: |
+#     cargo install cargo-deny
+#     cargo deny check
+#
+# - name: Benchmark tests
+#   run: |
+#     cargo bench --no-run
+#
+# - name: Check for unused dependencies
+#   run: |
+#     cargo install cargo-udeps
+#     cargo +nightly udeps
+

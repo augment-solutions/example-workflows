@@ -1,0 +1,134 @@
+name: Build & Test Java Service
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Name of the service to build'
+        required: true
+        type: string
+      service-path:
+        description: 'Path to the service directory'
+        required: true
+        type: string
+      java-version:
+        description: 'Java version to use'
+        required: false
+        type: string
+        default: '21'
+      run-tests:
+        description: 'Whether to run tests'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: 'temurin'
+          cache: 'maven'
+      
+      - name: Cache Maven packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles(format('{0}/pom.xml', inputs.service-path)) }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+      
+      - name: Verify Maven installation
+        run: mvn --version
+      
+      - name: Download dependencies
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📦 Downloading Maven dependencies..."
+          mvn dependency:go-offline -B
+      
+      - name: Compile code
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔨 Compiling Java code..."
+          mvn clean compile -B
+      
+      - name: Run tests
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🧪 Running tests..."
+          mvn test -B
+      
+      - name: Generate test coverage
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📊 Generating test coverage report..."
+          mvn jacoco:report -B || echo "⚠️  Coverage report generation failed (non-blocking)"
+      
+      - name: Upload coverage
+        if: ${{ inputs.run-tests }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ inputs.service-path }}/target/site/jacoco/jacoco.xml
+          flags: ${{ inputs.service-name }}
+          name: ${{ inputs.service-name }}
+          fail_ci_if_error: false
+      
+      - name: Package application
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📦 Packaging application..."
+          mvn package -DskipTests -B
+      
+      - name: Verify JAR file
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "✅ Verifying JAR file..."
+          ls -lh target/*.jar
+          echo "JAR file created successfully"
+      
+      - name: Run checkstyle
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running checkstyle..."
+          mvn checkstyle:check -B || echo "⚠️  Checkstyle issues found (non-blocking)"
+      
+      - name: Summary
+        run: |
+          echo "### ✅ Java Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Service**: ${{ inputs.service-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Java Version**: ${{ inputs.java-version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Framework**: Spring Boot" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tests**: ${{ inputs.run-tests && 'Passed ✅' || 'Skipped ⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build**: Success ✅" >> $GITHUB_STEP_SUMMARY
+
+# Future enhancements (commented for reference):
+# - name: Run SpotBugs
+#   run: |
+#     mvn spotbugs:check -B || true
+#
+# - name: Run PMD
+#   run: |
+#     mvn pmd:check -B || true
+#
+# - name: Dependency vulnerability check
+#   run: |
+#     mvn org.owasp:dependency-check-maven:check -B || true
+#
+# - name: SonarQube analysis
+#   env:
+#     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+#   run: |
+#     mvn sonar:sonar -B
+

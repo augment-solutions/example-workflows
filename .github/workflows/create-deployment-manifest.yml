@@ -1,0 +1,130 @@
+name: Create Deployment Manifest
+
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      image-tag:
+        description: 'Image tag to create manifest for'
+        required: true
+
+env:
+  REGISTRY: us-central1-docker.pkg.dev
+  PROJECT_ID: sa-sandbox-485100
+  REPOSITORY: ecomm-stack-images
+
+jobs:
+  create-manifest:
+    name: Create Deployment Manifest
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
+      actions: write  # Needed to upload artifacts that can be accessed by other workflows
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.image-tag }}"
+          else
+            # Extract from the triggering workflow - match CI tag format: branch-sha
+            COMMIT_SHA="${{ github.event.workflow_run.head_sha }}"
+            BRANCH="${{ github.event.workflow_run.head_branch }}"
+            TAG="${BRANCH}-${COMMIT_SHA:0:7}"
+          fi
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "Using image tag: $TAG"
+      
+      - name: Scan registry for available images
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          MANIFEST_FILE="deployment-manifest-${TAG}.json"
+          
+          echo "🔍 Scanning registry for images with tag: $TAG"
+          echo "{" > $MANIFEST_FILE
+          echo "  \"tag\": \"$TAG\"," >> $MANIFEST_FILE
+          echo "  \"created_at\": \"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"," >> $MANIFEST_FILE
+          echo "  \"commit_sha\": \"${{ github.event.workflow_run.head_sha || github.sha }}\"," >> $MANIFEST_FILE
+          echo "  \"services\": [" >> $MANIFEST_FILE
+          
+          # Get list of all services from kubernetes manifests
+          SERVICES=$(ls -d infrastructure/kubernetes/services/*/ 2>/dev/null | xargs -n 1 basename || echo "")
+          
+          FIRST=true
+          AVAILABLE_COUNT=0
+          MISSING_COUNT=0
+          
+          for service in $SERVICES; do
+            if [ -n "$service" ]; then
+              IMAGE_PATH="${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/$service:$TAG"
+              
+              if gcloud artifacts docker images describe "$IMAGE_PATH" &>/dev/null; then
+                if [ "$FIRST" = false ]; then
+                  echo "," >> $MANIFEST_FILE
+                fi
+                echo "    \"$service\"" >> $MANIFEST_FILE
+                echo "✅ $service"
+                AVAILABLE_COUNT=$((AVAILABLE_COUNT + 1))
+                FIRST=false
+              else
+                echo "❌ $service (missing)"
+                MISSING_COUNT=$((MISSING_COUNT + 1))
+              fi
+            fi
+          done
+          
+          echo "" >> $MANIFEST_FILE
+          echo "  ]," >> $MANIFEST_FILE
+          echo "  \"stats\": {" >> $MANIFEST_FILE
+          echo "    \"available\": $AVAILABLE_COUNT," >> $MANIFEST_FILE
+          echo "    \"missing\": $MISSING_COUNT," >> $MANIFEST_FILE
+          echo "    \"total\": $((AVAILABLE_COUNT + MISSING_COUNT))" >> $MANIFEST_FILE
+          echo "  }" >> $MANIFEST_FILE
+          echo "}" >> $MANIFEST_FILE
+          
+          echo ""
+          echo "📊 Summary:"
+          echo "  Available: $AVAILABLE_COUNT"
+          echo "  Missing: $MISSING_COUNT"
+          echo "  Total: $((AVAILABLE_COUNT + MISSING_COUNT))"
+          
+          cat $MANIFEST_FILE
+      
+      - name: Upload manifest as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-manifest-${{ steps.tag.outputs.tag }}
+          path: deployment-manifest-*.json
+          retention-days: 90
+      
+      - name: Create deployment summary
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          echo "## 📦 Deployment Manifest Created" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: $TAG" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.event.workflow_run.head_sha || github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Available Images" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          cat deployment-manifest-${TAG}.json >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+

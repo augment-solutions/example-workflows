@@ -1,0 +1,358 @@
+name: CI Pipeline
+
+on:
+  # Temporarily disabled for testing - will re-enable after validation
+  # pull_request:
+  #   branches: [main, develop]
+  #   paths:
+  #     - 'services/**'
+  #     - 'shared/**'
+  #     - '.github/workflows/**'
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - 'services/**'
+  #     - 'shared/**'
+  #     - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      build-all:
+        description: 'Build and push all services (ignore change detection)'
+        required: false
+        type: boolean
+        default: false
+      skip-tests:
+        description: 'Skip tests (only build and push images)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    name: Detect Changed Services
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.detect.outputs.changed-services || steps.detect-defaults.outputs.changed-services }}
+      all-services: ${{ steps.list-all.outputs.all-services }}
+      has-changes: ${{ steps.detect.outputs.has-changes || steps.detect-defaults.outputs.has-changes }}
+      count: ${{ steps.detect.outputs.count || steps.detect-defaults.outputs.count }}
+      build-all: ${{ steps.determine-mode.outputs.build-all }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine build mode
+        id: determine-mode
+        run: |
+          if [ "${{ github.event.inputs.build-all }}" == "true" ]; then
+            echo "build-all=true" >> $GITHUB_OUTPUT
+            echo "🔨 Build mode: ALL services (manual override)"
+          else
+            echo "build-all=false" >> $GITHUB_OUTPUT
+            echo "🔍 Build mode: Changed services only"
+          fi
+
+      - name: List all services
+        id: list-all
+        run: |
+          if [ "${{ github.event.inputs.build-all }}" == "true" ]; then
+            echo "📦 Discovering all services..."
+
+            # Get all service directories
+            SERVICES_JSON="["
+            FIRST=true
+
+            for service_dir in services/*/; do
+              if [ -d "$service_dir" ] && [ -f "${service_dir}Dockerfile" ]; then
+                SERVICE_NAME=$(basename "$service_dir")
+
+                # Detect language
+                LANGUAGE="unknown"
+                if [ -f "${service_dir}go.mod" ]; then
+                  LANGUAGE="go"
+                elif [ -f "${service_dir}requirements.txt" ] || [ -f "${service_dir}pyproject.toml" ]; then
+                  LANGUAGE="python"
+                elif [ -f "${service_dir}package.json" ]; then
+                  if grep -q "next" "${service_dir}package.json" 2>/dev/null; then
+                    LANGUAGE="nextjs"
+                  else
+                    LANGUAGE="node"
+                  fi
+                elif [ -f "${service_dir}pom.xml" ]; then
+                  LANGUAGE="java"
+                elif [ -f "${service_dir}Cargo.toml" ]; then
+                  LANGUAGE="rust"
+                fi
+
+                if [ "$FIRST" = false ]; then
+                  SERVICES_JSON="${SERVICES_JSON},"
+                fi
+
+                SERVICES_JSON="${SERVICES_JSON}{\"name\":\"${SERVICE_NAME}\",\"path\":\"${service_dir%/}\",\"language\":\"${LANGUAGE}\"}"
+                FIRST=false
+
+                echo "  ✅ $SERVICE_NAME ($LANGUAGE)"
+              fi
+            done
+
+            SERVICES_JSON="${SERVICES_JSON}]"
+            echo "all-services=$SERVICES_JSON" >> $GITHUB_OUTPUT
+
+            echo ""
+            echo "📊 Total services found: $(echo "$SERVICES_JSON" | jq '. | length')"
+          else
+            # Set empty array when not building all
+            echo "all-services=[]" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Detect changes
+        id: detect
+        if: github.event.inputs.build-all != 'true'
+        uses: ./.github/actions/detect-changes
+        with:
+          base-ref: origin/main
+          services-path: services
+
+      - name: Set default outputs for skipped detect step
+        id: detect-defaults
+        if: github.event.inputs.build-all == 'true'
+        run: |
+          # When build-all is true, the detect step is skipped
+          # Set default empty values to prevent undefined outputs
+          echo "changed-services=[]" >> $GITHUB_OUTPUT
+          echo "has-changes=false" >> $GITHUB_OUTPUT
+          echo "count=0" >> $GITHUB_OUTPUT
+
+      - name: Display detected services
+        run: |
+          echo "### 🔍 Service Detection" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ github.event.inputs.build-all }}" == "true" ]; then
+            echo "**Mode**: Build ALL services (manual override)" >> $GITHUB_STEP_SUMMARY
+            echo "**Count**: $(echo '${{ steps.list-all.outputs.all-services }}' | jq '. | length')" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Services**:" >> $GITHUB_STEP_SUMMARY
+            echo '```json' >> $GITHUB_STEP_SUMMARY
+            echo '${{ steps.list-all.outputs.all-services }}' | jq . >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "**Mode**: Changed services only" >> $GITHUB_STEP_SUMMARY
+            echo "**Count**: ${{ steps.detect.outputs.count }}" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            if [ "${{ steps.detect.outputs.has-changes }}" == "true" ]; then
+              echo "**Services**:" >> $GITHUB_STEP_SUMMARY
+              echo '```json' >> $GITHUB_STEP_SUMMARY
+              echo '${{ steps.detect.outputs.changed-services }}' | jq . >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+            else
+              echo "No service changes detected." >> $GITHUB_STEP_SUMMARY
+            fi
+          fi
+
+  build-and-test:
+    name: Build Docker Images
+    needs: detect-changes
+    if: |
+      needs.detect-changes.outputs.build-all == 'true' ||
+      needs.detect-changes.outputs.has-changes == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.build-all == 'true' && needs.detect-changes.outputs.all-services || needs.detect-changes.outputs.services) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker Image
+        run: |
+          echo "🐳 Building Docker image for: ${{ matrix.service.name }}"
+
+          # Check if Dockerfile exists
+          if [ ! -f "${{ matrix.service.path }}/Dockerfile" ]; then
+            echo "⚠️  No Dockerfile found for ${{ matrix.service.name }}, skipping..."
+            exit 0
+          fi
+
+          # Build from project root (same as local script)
+          # This allows Dockerfiles to access shared/ directory
+          docker build \
+            -t ${{ matrix.service.name }}:test \
+            -f ${{ matrix.service.path }}/Dockerfile \
+            .
+
+          echo "✅ Successfully built ${{ matrix.service.name }}"
+
+  docker-build-push:
+    name: Docker Build & Push
+    needs: [detect-changes, build-and-test]
+    if: |
+      (needs.detect-changes.outputs.build-all == 'true' && github.event_name == 'workflow_dispatch') ||
+      (needs.detect-changes.outputs.has-changes == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.build-all == 'true' && needs.detect-changes.outputs.all-services || needs.detect-changes.outputs.services) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: us-central1-docker.pkg.dev/sa-sandbox-485100/ecomm-stack-images/${{ matrix.service.name }}
+          tags: |
+            type=sha,prefix={{branch}}-,format=short
+            type=raw,value=latest
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ matrix.service.path }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image summary
+        run: |
+          echo "### 🐳 Docker Image: ${{ matrix.service.name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags**: ${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+
+  # augment-analysis:
+  #   name: Augment AI Analysis
+  #   needs: [detect-changes, build-and-test]
+  #   if: failure() && needs.detect-changes.outputs.has-changes == 'true'
+  #   runs-on: ubuntu-latest
+  #   permissions:
+  #     contents: read
+  #     pull-requests: write
+  #     actions: read
+
+  #   steps:
+  #     - name: Checkout code
+  #       uses: actions/checkout@v4
+
+  #     - name: Gather failure context
+  #       id: context
+  #       run: |
+  #         # Get workflow logs
+  #         gh run view ${{ github.run_id }} --log > /tmp/workflow-logs.txt || echo "No logs" > /tmp/workflow-logs.txt
+
+  #         # Get changed files
+  #         if [ "${{ github.event_name }}" == "pull_request" ]; then
+  #           gh pr view ${{ github.event.pull_request.number }} --json files --jq '.files[].path' > /tmp/changed-files.txt
+  #         else
+  #           git diff --name-only HEAD~1 HEAD > /tmp/changed-files.txt
+  #         fi
+
+  #         echo "context-gathered=true" >> $GITHUB_OUTPUT
+  #       env:
+  #         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  #     - name: Run Augment diagnosis
+  #       id: diagnosis
+  #       uses: ./.github/actions/augment-diagnose
+  #       with:
+  #         augment-api-key: ${{ secrets.AUGMENT_API_KEY }}
+  #         failure-logs: /tmp/workflow-logs.txt
+  #         github-token: ${{ secrets.GITHUB_TOKEN }}
+  #         changed-files: ${{ needs.detect-changes.outputs.services }}
+
+  #     - name: Post diagnosis to PR
+  #       if: github.event_name == 'pull_request'
+  #       uses: actions/github-script@v7
+  #       with:
+  #         github-token: ${{ secrets.GITHUB_TOKEN }}
+  #         script: |
+  #           const rootCause = `${{ steps.diagnosis.outputs.root-cause }}`;
+  #           const fix = `${{ steps.diagnosis.outputs.recommended-fix }}`;
+  #           const confidence = `${{ steps.diagnosis.outputs.confidence }}`;
+
+  #           const confidenceEmoji = {
+  #             'high': '🎯',
+  #             'medium': '🤔',
+  #             'low': '❓'
+  #           };
+
+  #           const comment = `## 🤖 Augment AI Failure Analysis
+
+  #           ${confidenceEmoji[confidence] || '🤔'} **Confidence**: ${confidence}
+
+  #           ### Root Cause
+  #           ${rootCause}
+
+  #           ### Recommended Fix
+  #           ${fix}
+
+  #           ---
+  #           *Automatically generated by Augment AI • [View Run](${context.payload.repository.html_url}/actions/runs/${context.runId})*
+  #           `;
+
+  #           await github.rest.issues.createComment({
+  #             owner: context.repo.owner,
+  #             repo: context.repo.repo,
+  #             issue_number: context.issue.number,
+  #             body: comment
+  #           });
+
+  summary:
+    name: CI Summary
+    needs: [detect-changes, build-and-test, docker-build-push]
+    # needs: [detect-changes, build-and-test, docker-build-push, augment-analysis]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate summary
+        run: |
+          echo "## 🎯 CI Pipeline Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ needs.detect-changes.outputs.build-all }}" == "true" ]; then
+            echo "- **Mode**: Build ALL services (manual override)" >> $GITHUB_STEP_SUMMARY
+            echo "- **Total Services**: $(echo '${{ needs.detect-changes.outputs.all-services }}' | jq '. | length' 2>/dev/null || echo 'N/A')" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Mode**: Changed services only" >> $GITHUB_STEP_SUMMARY
+            echo "- **Changed Services**: ${{ needs.detect-changes.outputs.count }}" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "- **Build & Test**: ${{ needs.build-and-test.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Docker Build & Push**: ${{ needs.docker-build-push.result || 'Skipped' }}" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ github.event.inputs.skip-tests }}" == "true" ]; then
+            echo "- **Tests**: Skipped (skip-tests=true)" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          # if [ "${{ needs.augment-analysis.result }}" == "success" ]; then
+          #   echo "- **🤖 AI Analysis**: Available in PR comments" >> $GITHUB_STEP_SUMMARY
+          # fi

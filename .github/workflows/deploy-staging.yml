@@ -1,0 +1,576 @@
+name: Deploy to Staging
+
+on:
+  # Automatic deployment when CI completes on main branch
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types:
+      - completed
+    branches:
+      - main
+
+  # Manual deployment with custom options
+  workflow_dispatch:
+    inputs:
+      services:
+        description: 'Services to deploy (comma-separated, or "all")'
+        required: false
+        default: 'all'
+      image-tag:
+        description: 'Image tag to deploy (leave empty to use latest commit SHA from main)'
+        required: false
+      source-branch:
+        description: 'Source branch to deploy from (default: main)'
+        required: false
+        default: 'main'
+
+env:
+  GKE_CLUSTER: ecomm-stack
+  GKE_REGION: us-central1
+  NAMESPACE: staging
+  REGISTRY: us-central1-docker.pkg.dev
+  PROJECT_ID: sa-sandbox-485100
+  REPOSITORY: ecomm-stack-images
+
+jobs:
+  validate:
+    name: Validate Deployment
+    runs-on: ubuntu-latest
+    # Only run if CI workflow succeeded (for workflow_run) or always for manual dispatch
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    outputs:
+      image-tag: ${{ steps.determine-tag.outputs.tag }}
+      services: ${{ steps.determine-services.outputs.services }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.source-branch || 'main' }}
+
+      - name: Determine image tag
+        id: determine-tag
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            # Auto-deployment: use commit SHA from the triggering workflow
+            COMMIT_SHA="${{ github.event.workflow_run.head_sha }}"
+            TAG="${{ github.event.workflow_run.head_branch }}-${COMMIT_SHA:0:7}"
+            echo "🤖 Auto-deployment triggered by CI workflow"
+            echo "Using image tag from CI build: $TAG"
+          elif [ -n "${{ github.event.inputs.image-tag }}" ]; then
+            # Manual deployment with specified tag
+            TAG="${{ github.event.inputs.image-tag }}"
+            echo "👤 Manual deployment with specified tag: $TAG"
+          else
+            # Manual deployment without tag: use latest commit from source branch
+            COMMIT_SHA=$(git rev-parse HEAD)
+            BRANCH="${{ github.event.inputs.source-branch || 'main' }}"
+            TAG="${BRANCH}-${COMMIT_SHA:0:7}"
+            echo "👤 Manual deployment using latest commit from $BRANCH: $TAG"
+          fi
+
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "✅ Image tag determined: $TAG"
+
+      - name: Determine services to deploy
+        id: determine-services
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            # Auto-deployment: deploy all services
+            echo "services=all" >> $GITHUB_OUTPUT
+            echo "🤖 Auto-deployment will deploy all services"
+          else
+            # Manual deployment: use specified services
+            SERVICES="${{ github.event.inputs.services || 'all' }}"
+            echo "services=$SERVICES" >> $GITHUB_OUTPUT
+            echo "👤 Manual deployment will deploy: $SERVICES"
+          fi
+
+      - name: Validation summary
+        run: |
+          echo "### ✅ Pre-deployment Validation" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployment Type**: ${{ github.event_name == 'workflow_run' && '🤖 Automatic' || '👤 Manual' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: \`${{ steps.determine-tag.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ steps.determine-services.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            echo "- **Triggered By**: CI workflow completion" >> $GITHUB_STEP_SUMMARY
+            echo "- **Commit**: ${{ github.event.workflow_run.head_sha }}" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  deploy:
+    name: Deploy to Staging
+    needs: validate
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://staging.ecomm-stack.example.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download deployment manifest (if available)
+        id: manifest
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: deployment-manifest-${{ needs.validate.outputs.image-tag }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      
+      - name: Install gke-gcloud-auth-plugin
+        run: |
+          gcloud components install gke-gcloud-auth-plugin
+      
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }} \
+            --region=${{ env.GKE_REGION }} \
+            --project=${{ env.PROJECT_ID }}
+      
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+      
+      - name: Determine services to deploy
+        id: services
+        run: |
+          SERVICES_INPUT="${{ needs.validate.outputs.services }}"
+
+          if [ "$SERVICES_INPUT" == "all" ]; then
+            echo "Deploying all services"
+            SERVICES=$(ls -d infrastructure/kubernetes/services/*/ | xargs -n 1 basename)
+          else
+            echo "Deploying specific services: $SERVICES_INPUT"
+            SERVICES=$(echo "$SERVICES_INPUT" | tr ',' '\n')
+          fi
+
+          echo "services<<EOF" >> $GITHUB_OUTPUT
+          echo "$SERVICES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Validate images exist in registry
+        run: |
+          echo "🔍 Validating that all images exist in the registry..."
+          IMAGE_TAG="${{ needs.validate.outputs.image-tag }}"
+          MANIFEST_FILE="deployment-manifest-${IMAGE_TAG}.json"
+
+          # Services that are allowed to be missing (not yet built/deployed)
+          ALLOWED_MISSING="control-plane-ui event-store-service"
+
+          # Check if we have a deployment manifest
+          if [ -f "$MANIFEST_FILE" ]; then
+            echo "📋 Using deployment manifest for validation"
+
+            # Extract available services from manifest
+            AVAILABLE_SERVICES=$(jq -r '.services[]' "$MANIFEST_FILE")
+            MISSING_COUNT=$(jq -r '.stats.missing' "$MANIFEST_FILE")
+
+            if [ "$MISSING_COUNT" -gt 0 ]; then
+              echo "⚠️  Warning: Manifest indicates $MISSING_COUNT services are missing images"
+            fi
+
+            # Validate requested services against manifest
+            echo "${{ steps.services.outputs.services }}" | while read -r service; do
+              if [ -n "$service" ]; then
+                if echo "$AVAILABLE_SERVICES" | grep -q "^${service}$"; then
+                  echo "✅ $service (from manifest)"
+                else
+                  # Check if this service is allowed to be missing
+                  if echo "$ALLOWED_MISSING" | grep -qw "$service"; then
+                    echo "⚠️  $service not in manifest (allowed to be missing, will skip)"
+                  else
+                    echo "⚠️  $service not in manifest (will attempt deployment anyway)"
+                    echo "$service" >> /tmp/missing_images.txt
+                  fi
+                fi
+              fi
+            done
+          else
+            echo "⚠️  No deployment manifest found, validating directly against registry..."
+
+            echo "${{ steps.services.outputs.services }}" | while read -r service; do
+              if [ -n "$service" ]; then
+                echo "Checking image for $service..."
+                IMAGE_PATH="${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/$service:$IMAGE_TAG"
+
+                if ! gcloud artifacts docker images describe "$IMAGE_PATH" &>/dev/null; then
+                  # Check if this service is allowed to be missing
+                  if echo "$ALLOWED_MISSING" | grep -qw "$service"; then
+                    echo "⚠️  Image not found for $service (allowed to be missing, skipping)"
+                  else
+                    echo "⚠️  Image not found: $IMAGE_PATH"
+                    echo "$service" >> /tmp/missing_images.txt
+                  fi
+                else
+                  echo "✅ Image exists: $service:$IMAGE_TAG"
+                fi
+              fi
+            done
+          fi
+
+          if [ -f /tmp/missing_images.txt ]; then
+            echo ""
+            echo "⚠️  WARNING: The following services are missing images with tag '$IMAGE_TAG':"
+            cat /tmp/missing_images.txt
+            echo ""
+            echo "This is staging, so continuing anyway. These services will be skipped."
+          else
+            echo "✅ All images validated successfully"
+          fi
+
+      - name: Create backup of current state
+        run: |
+          echo "📦 Creating backup of current deployments..."
+          mkdir -p backups
+          echo "${{ steps.services.outputs.services }}" | while read -r service; do
+            if [ -n "$service" ]; then
+              kubectl get deployment $service -n ${{ env.NAMESPACE }} -o yaml > backups/$service-backup.yaml || true
+            fi
+          done
+
+      - name: Deploy services
+        run: |
+          IMAGE_TAG="${{ needs.validate.outputs.image-tag }}"
+
+          # Use a file to track failures (persists across subshells)
+          FAILED_SERVICES_FILE="/tmp/failed_services.txt"
+          ROLLBACK_FAILED_FILE="/tmp/rollback_failed.txt"
+          > "$FAILED_SERVICES_FILE"
+          > "$ROLLBACK_FAILED_FILE"
+
+          echo "${{ steps.services.outputs.services }}" | while read -r service; do
+            if [ -n "$service" ]; then
+              echo "🚀 Deploying $service to staging..."
+
+              # Check if deployment exists first
+              if ! kubectl get deployment "$service" -n ${{ env.NAMESPACE }} &>/dev/null; then
+                echo "⚠️  Deployment $service not found, skipping"
+                continue
+              fi
+
+              # Update image tag in deployment
+              if ! kubectl set image deployment/$service \
+                $service=${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/$service:$IMAGE_TAG \
+                -n ${{ env.NAMESPACE }}; then
+                echo "❌ Failed to update image for $service"
+                echo "$service" >> "$FAILED_SERVICES_FILE"
+                continue
+              fi
+
+              # Wait for rollout (with timeout - 3 minutes for staging)
+              if ! kubectl rollout status deployment/$service \
+                -n ${{ env.NAMESPACE }} \
+                --timeout=3m; then
+                echo "❌ Rollout failed for $service"
+                echo "🔄 Rolling back..."
+                echo "$service" >> "$FAILED_SERVICES_FILE"
+
+                # Perform rollback
+                if kubectl rollout undo deployment/$service -n ${{ env.NAMESPACE }}; then
+                  echo "⏳ Waiting for rollback to complete..."
+                  if kubectl rollout status deployment/$service -n ${{ env.NAMESPACE }} --timeout=2m; then
+                    echo "✅ Rollback successful for $service"
+                  else
+                    echo "❌ Rollback verification failed for $service"
+                    echo "$service" >> "$ROLLBACK_FAILED_FILE"
+                  fi
+                else
+                  echo "❌ Rollback command failed for $service"
+                  echo "$service" >> "$ROLLBACK_FAILED_FILE"
+                fi
+              else
+                echo "✅ $service deployed successfully"
+              fi
+            fi
+          done
+
+          # Check for rollback failures (warning in staging)
+          if [ -s "$ROLLBACK_FAILED_FILE" ]; then
+            echo ""
+            echo "⚠️  WARNING: Rollback failed for the following services:"
+            cat "$ROLLBACK_FAILED_FILE"
+            echo ""
+            echo "These services may be in an inconsistent state."
+          fi
+
+          # Check for deployment failures (warning in staging)
+          if [ -s "$FAILED_SERVICES_FILE" ]; then
+            echo ""
+            echo "⚠️  Deployment failed for the following services:"
+            cat "$FAILED_SERVICES_FILE"
+            echo ""
+            echo "This is staging, so not failing the workflow."
+          fi
+      
+      - name: Verify deployments
+        run: |
+          echo "### 📊 Deployment Status" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          kubectl get deployments -n ${{ env.NAMESPACE }}
+          kubectl get deployments -n ${{ env.NAMESPACE }} >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      
+      - name: Check pod health
+        run: |
+          echo "### 🏥 Pod Health" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          kubectl get pods -n ${{ env.NAMESPACE }}
+          kubectl get pods -n ${{ env.NAMESPACE }} >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+      
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "## ✅ Staging Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: Staging 🧪" >> $GITHUB_STEP_SUMMARY
+          echo "- **Cluster**: ${{ env.GKE_CLUSTER }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Namespace**: ${{ env.NAMESPACE }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: ${{ needs.validate.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ needs.validate.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f /tmp/failed_services.txt ] && [ -s /tmp/failed_services.txt ]; then
+            echo "### ⚠️  Some Services Failed" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/failed_services.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ✅ All services deployed successfully" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Deployment failure summary
+        if: failure()
+        run: |
+          echo "## ❌ Staging Deployment Failed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: Staging" >> $GITHUB_STEP_SUMMARY
+          echo "- **Cluster**: ${{ env.GKE_CLUSTER }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Namespace**: ${{ env.NAMESPACE }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: ${{ needs.validate.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Services**: ${{ needs.validate.outputs.services }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f /tmp/missing_images.txt ]; then
+            echo "### ⚠️  Missing Images" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services are missing container images:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/missing_images.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ -f /tmp/failed_services.txt ]; then
+            echo "### ❌ Failed Deployments" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services failed to deploy:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/failed_services.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ -f /tmp/rollback_failed.txt ]; then
+            echo "### ⚠️  Rollback Failures" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "The following services failed to rollback:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/rollback_failed.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Send Slack notification on failure
+        if: failure() && vars.SLACK_WEBHOOK_URL != ''
+        run: |
+          WORKFLOW_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          # Determine failure type
+          if [ -f /tmp/rollback_failed.txt ]; then
+            SEVERITY="⚠️  WARNING"
+            COLOR="#FFA500"
+            FAILURE_TYPE="Rollback Failure"
+            SERVICES=$(cat /tmp/rollback_failed.txt | tr '\n' ', ' | sed 's/,$//')
+          elif [ -f /tmp/missing_images.txt ]; then
+            SEVERITY="⚠️  WARNING"
+            COLOR="#FFFF00"
+            FAILURE_TYPE="Missing Images"
+            SERVICES=$(cat /tmp/missing_images.txt | tr '\n' ', ' | sed 's/,$//')
+          elif [ -f /tmp/failed_services.txt ]; then
+            SEVERITY="⚠️  WARNING"
+            COLOR="#FFFF00"
+            FAILURE_TYPE="Deployment Failed"
+            SERVICES=$(cat /tmp/failed_services.txt | tr '\n' ', ' | sed 's/,$//')
+          else
+            SEVERITY="⚠️  WARNING"
+            COLOR="#FFA500"
+            FAILURE_TYPE="Unknown Failure"
+            SERVICES="N/A"
+          fi
+
+          # Create Slack message payload
+          cat > /tmp/slack_payload.json <<EOF
+          {
+            "attachments": [
+              {
+                "color": "$COLOR",
+                "blocks": [
+                  {
+                    "type": "header",
+                    "text": {
+                      "type": "plain_text",
+                      "text": "$SEVERITY Staging Deployment Failed"
+                    }
+                  },
+                  {
+                    "type": "section",
+                    "fields": [
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Environment:*\nStaging 🧪"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Failure Type:*\n$FAILURE_TYPE"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Image Tag:*\n\\\`${{ needs.validate.outputs.image-tag }}\\\`"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Triggered By:*\n${{ github.actor }}"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "text": {
+                      "type": "mrkdwn",
+                      "text": "*Affected Services:*\n\\\`$SERVICES\\\`"
+                    }
+                  },
+                  {
+                    "type": "actions",
+                    "elements": [
+                      {
+                        "type": "button",
+                        "text": {
+                          "type": "plain_text",
+                          "text": "View Workflow Run"
+                        },
+                        "url": "$WORKFLOW_URL",
+                        "style": "primary"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+          # Send to Slack
+          curl -X POST "${{ vars.SLACK_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/slack_payload.json
+
+      - name: Send Slack notification on success
+        if: success() && vars.SLACK_WEBHOOK_URL != ''
+        run: |
+          WORKFLOW_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          # Check if there were any warnings
+          if [ -f /tmp/failed_services.txt ] && [ -s /tmp/failed_services.txt ]; then
+            COLOR="#FFA500"
+            STATUS_TEXT="⚠️  Staging Deployment Complete (with warnings)"
+            FAILED_SERVICES=$(cat /tmp/failed_services.txt | tr '\n' ', ' | sed 's/,$//')
+            EXTRA_FIELD=",{\"type\": \"mrkdwn\",\"text\": \"*Failed Services:*\n\\\`$FAILED_SERVICES\\\`\"}"
+          else
+            COLOR="#36a64f"
+            STATUS_TEXT="✅ Staging Deployment Successful"
+            EXTRA_FIELD=""
+          fi
+
+          cat > /tmp/slack_payload.json <<EOF
+          {
+            "attachments": [
+              {
+                "color": "$COLOR",
+                "blocks": [
+                  {
+                    "type": "header",
+                    "text": {
+                      "type": "plain_text",
+                      "text": "$STATUS_TEXT"
+                    }
+                  },
+                  {
+                    "type": "section",
+                    "fields": [
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Environment:*\nStaging 🧪"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Image Tag:*\n\\\`${{ needs.validate.outputs.image-tag }}\\\`"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Services:*\n${{ needs.validate.outputs.services }}"
+                      },
+                      {
+                        "type": "mrkdwn",
+                        "text": "*Triggered By:*\n${{ github.actor }}"
+                      }$EXTRA_FIELD
+                    ]
+                  },
+                  {
+                    "type": "actions",
+                    "elements": [
+                      {
+                        "type": "button",
+                        "text": {
+                          "type": "plain_text",
+                          "text": "View Workflow Run"
+                        },
+                        "url": "$WORKFLOW_URL"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+          curl -X POST "${{ vars.SLACK_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/slack_payload.json
+
+# Future enhancements (commented for reference):
+# - name: Run smoke tests
+#   run: |
+#     ./scripts/smoke-tests.sh staging
+#
+# - name: Create deployment annotation in Datadog
+#   run: |
+#     curl -X POST "https://api.datadoghq.com/api/v1/events" \
+#       -H "DD-API-KEY: ${{ secrets.DD_API_KEY }}" \
+#       -d '{"title": "Staging Deployment", "text": "Deployed to staging"}'
+

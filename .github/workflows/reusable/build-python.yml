@@ -1,0 +1,132 @@
+name: Build & Test Python Service
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Name of the service to build'
+        required: true
+        type: string
+      service-path:
+        description: 'Path to the service directory'
+        required: true
+        type: string
+      python-version:
+        description: 'Python version to use'
+        required: false
+        type: string
+        default: '3.11'
+      run-tests:
+        description: 'Whether to run tests'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: 'pip'
+          cache-dependency-path: ${{ inputs.service-path }}/requirements.txt
+      
+      - name: Install dependencies
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📦 Installing Python dependencies..."
+          python -m pip install --upgrade pip
+          
+          # Install from requirements.txt or pyproject.toml
+          if [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt
+          elif [ -f "pyproject.toml" ]; then
+            pip install -e .
+          fi
+          
+          # Install dev dependencies if they exist
+          if [ -f "requirements-dev.txt" ]; then
+            pip install -r requirements-dev.txt
+          fi
+      
+      - name: Run ruff (linting)
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running ruff linter..."
+          pip install ruff
+          ruff check . || echo "⚠️  Linting issues found (non-blocking)"
+      
+      - name: Run black (formatting check)
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🎨 Checking code formatting with black..."
+          pip install black
+          black --check . || echo "⚠️  Formatting issues found (non-blocking)"
+      
+      - name: Run mypy (type checking)
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🔍 Running mypy type checker..."
+          pip install mypy
+          mypy . --ignore-missing-imports || echo "⚠️  Type checking issues found (non-blocking)"
+      
+      - name: Run tests with pytest
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "🧪 Running tests with pytest..."
+          pip install pytest pytest-cov pytest-asyncio
+          
+          if [ -d "tests" ]; then
+            pytest tests/ -v --cov=app --cov-report=xml --cov-report=term
+          else
+            echo "⚠️  No tests directory found, skipping tests"
+          fi
+      
+      - name: Upload coverage
+        if: ${{ inputs.run-tests }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ inputs.service-path }}/coverage.xml
+          flags: ${{ inputs.service-name }}
+          name: ${{ inputs.service-name }}
+          fail_ci_if_error: false
+      
+      - name: Check imports with isort
+        working-directory: ${{ inputs.service-path }}
+        run: |
+          echo "📋 Checking import sorting..."
+          pip install isort
+          isort --check-only . || echo "⚠️  Import sorting issues found (non-blocking)"
+      
+      - name: Summary
+        run: |
+          echo "### ✅ Python Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Service**: ${{ inputs.service-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Python Version**: ${{ inputs.python-version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tests**: ${{ inputs.run-tests && 'Passed ✅' || 'Skipped ⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Linting**: Completed ✅" >> $GITHUB_STEP_SUMMARY
+
+# Future enhancements (commented for reference):
+# - name: Security scan with bandit
+#   run: |
+#     pip install bandit
+#     bandit -r app/ -f json -o bandit-report.json || true
+#
+# - name: Dependency check with safety
+#   run: |
+#     pip install safety
+#     safety check --json || true
+#
+# - name: Run integration tests
+#   run: |
+#     pytest tests/integration/ -v --maxfail=1
+

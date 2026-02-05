@@ -1,0 +1,222 @@
+name: Auggie Demo Cleanup
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  cleanup:
+    name: Cleanup Demo Assets
+    runs-on: ubuntu-latest
+    # Only run if: manual dispatch, or /auggieCleanup comment
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/auggieCleanup'))
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add reaction to trigger comment
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: '+1'
+            });
+
+      - name: Close auggie demo PRs
+        id: close-prs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- auggie-demo-pr -->';
+            let closedPRs = [];
+            
+            // Get all open PRs
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open'
+            });
+            
+            for (const pr of prs) {
+              if (pr.body && pr.body.includes(marker)) {
+                await github.rest.pulls.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr.number,
+                  state: 'closed'
+                });
+                closedPRs.push(`#${pr.number} - ${pr.title}`);
+                console.log(`Closed PR #${pr.number}: ${pr.title}`);
+              }
+            }
+            
+            core.setOutput('count', closedPRs.length);
+            core.setOutput('list', closedPRs.join('\n'));
+            return closedPRs;
+
+      - name: Delete auggie branches
+        id: delete-branches
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let deletedBranches = [];
+            
+            // Get all branches with auggie/ prefix
+            const branches = await github.paginate(github.rest.repos.listBranches, {
+              owner: context.repo.owner,
+              repo: context.repo.repo
+            });
+            
+            for (const branch of branches) {
+              if (branch.name.startsWith('auggie/')) {
+                try {
+                  await github.rest.git.deleteRef({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    ref: `heads/${branch.name}`
+                  });
+                  deletedBranches.push(branch.name);
+                  console.log(`Deleted branch: ${branch.name}`);
+                } catch (error) {
+                  console.log(`Failed to delete branch ${branch.name}: ${error.message}`);
+                }
+              }
+            }
+            
+            core.setOutput('count', deletedBranches.length);
+            core.setOutput('list', deletedBranches.join('\n'));
+            return deletedBranches;
+
+      - name: Delete auggie demo comments
+        id: delete-comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- auggie-demo-comment -->';
+            let deletedComments = 0;
+            
+            // Get all open issues (includes PRs)
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all'
+            });
+            
+            for (const issue of issues) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number
+              });
+              
+              for (const comment of comments) {
+                if (comment.body && comment.body.includes(marker)) {
+                  await github.rest.issues.deleteComment({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    comment_id: comment.id
+                  });
+                  deletedComments++;
+                  console.log(`Deleted comment ${comment.id} on issue #${issue.number}`);
+                }
+              }
+            }
+            
+            core.setOutput('count', deletedComments);
+            return deletedComments;
+
+      - name: Remove auggie labels from issues
+        id: remove-labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labelsToRemove = ['auggieSpec', 'auggieImplement'];
+            let labelsRemoved = 0;
+            
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all'
+            });
+            
+            for (const issue of issues) {
+              const issueLabels = issue.labels.map(l => l.name);
+              
+              for (const label of labelsToRemove) {
+                if (issueLabels.includes(label)) {
+                  try {
+                    await github.rest.issues.removeLabel({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      issue_number: issue.number,
+                      name: label
+                    });
+                    labelsRemoved++;
+                    console.log(`Removed label '${label}' from issue #${issue.number}`);
+                  } catch (error) {
+                    console.log(`Failed to remove label: ${error.message}`);
+                  }
+                }
+              }
+            }
+            
+            core.setOutput('count', labelsRemoved);
+            return labelsRemoved;
+
+      - name: Post cleanup summary
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prsClosed = '${{ steps.close-prs.outputs.count }}';
+            const branchesDeleted = '${{ steps.delete-branches.outputs.count }}';
+            const commentsDeleted = '${{ steps.delete-comments.outputs.count }}';
+            const labelsRemoved = '${{ steps.remove-labels.outputs.count }}';
+
+            const summary = [
+              '<!-- auggie-demo-comment -->',
+              '## 🧹 Auggie Demo Cleanup Complete',
+              '',
+              '| Asset Type | Count |',
+              '|------------|-------|',
+              `| PRs Closed | ${prsClosed} |`,
+              `| Branches Deleted | ${branchesDeleted} |`,
+              `| Comments Deleted | ${commentsDeleted} |`,
+              `| Labels Removed | ${labelsRemoved} |`,
+              '',
+              'The demo environment has been reset and is ready for the next demo.'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: summary
+            });
+
+      - name: Generate job summary
+        run: |
+          echo "## 🧹 Auggie Demo Cleanup Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Asset Type | Count |" >> $GITHUB_STEP_SUMMARY
+          echo "|------------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| PRs Closed | ${{ steps.close-prs.outputs.count }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Branches Deleted | ${{ steps.delete-branches.outputs.count }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Comments Deleted | ${{ steps.delete-comments.outputs.count }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Labels Removed | ${{ steps.remove-labels.outputs.count }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ Cleanup completed successfully!" >> $GITHUB_STEP_SUMMARY
+

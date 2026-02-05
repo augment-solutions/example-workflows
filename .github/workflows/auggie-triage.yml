@@ -1,0 +1,262 @@
+name: Auggie CI/CD Triage
+
+# Manual trigger - invoked via Slack "Fix with Auggie" button
+# User clicks button -> opens workflow page -> enters values from Slack message
+on:
+  # NOTE: repository_dispatch is commented out for now. Can be enabled for auto-trigger.
+  # repository_dispatch:
+  #   types: [auggie-triage]
+
+  workflow_dispatch:
+    inputs:
+      workflow_run_id:
+        description: 'Failed workflow run ID to triage'
+        required: true
+        type: string
+      failed_services:
+        description: 'Comma-separated list of failed services'
+        required: false
+        type: string
+      source_branch:
+        description: 'Branch where the failure occurred'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+env:
+  REGISTRY: us-central1-docker.pkg.dev
+  PROJECT_ID: sa-sandbox-485100
+  REPOSITORY: ecomm-stack-images
+
+jobs:
+  detect-failure:
+    name: Detect CI/CD Failure
+    runs-on: ubuntu-latest
+    outputs:
+      should_triage: ${{ steps.analyze.outputs.should_triage }}
+      failure_type: ${{ steps.analyze.outputs.failure_type }}
+      failed_service: ${{ steps.analyze.outputs.failed_service }}
+      workflow_run_id: ${{ steps.analyze.outputs.workflow_run_id }}
+      commit_sha: ${{ steps.analyze.outputs.commit_sha }}
+      branch: ${{ steps.analyze.outputs.branch }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Analyze failure
+        id: analyze
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "🔍 Analyzing CI/CD failure..."
+
+          # Get inputs from workflow_dispatch
+          # NOTE: repository_dispatch support is commented out. Uncomment below to enable auto-trigger.
+          # if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
+          #   echo "📨 Triggered via repository_dispatch (auto-triggered from Slack notification)"
+          #   RUN_ID="${{ github.event.client_payload.workflow_run_id }}"
+          #   INPUT_BRANCH="${{ github.event.client_payload.source_branch }}"
+          #   INPUT_SERVICES="${{ github.event.client_payload.failed_services }}"
+          # else
+          echo "📨 Triggered via workflow_dispatch (manual from Slack button)"
+          RUN_ID="${{ github.event.inputs.workflow_run_id }}"
+          INPUT_BRANCH="${{ github.event.inputs.source_branch }}"
+          INPUT_SERVICES="${{ github.event.inputs.failed_services }}"
+          # fi
+
+          if [ -z "$RUN_ID" ]; then
+            echo "❌ No workflow run ID provided"
+            echo "should_triage=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Get run details
+          RUN_INFO=$(gh run view "$RUN_ID" --json headSha,headBranch,conclusion 2>/dev/null) || {
+            echo "❌ Failed to fetch workflow run $RUN_ID"
+            echo "should_triage=false" >> $GITHUB_OUTPUT
+            exit 0
+          }
+
+          COMMIT_SHA=$(echo "$RUN_INFO" | jq -r '.headSha')
+          # Use input branch if provided, otherwise get from run info
+          if [ -n "$INPUT_BRANCH" ]; then
+            BRANCH="$INPUT_BRANCH"
+          else
+            BRANCH=$(echo "$RUN_INFO" | jq -r '.headBranch')
+          fi
+
+          echo "workflow_run_id=$RUN_ID" >> $GITHUB_OUTPUT
+          echo "commit_sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+
+          echo "📋 Workflow Run: $RUN_ID"
+          echo "📋 Commit: $COMMIT_SHA"
+          echo "📋 Branch: $BRANCH"
+          echo "📋 Input Services: $INPUT_SERVICES"
+
+          # Download and analyze logs
+          echo "📥 Downloading workflow logs..."
+          gh run download "$RUN_ID" --name "build-logs" -D /tmp/logs 2>/dev/null || true
+
+          # Also get the raw logs
+          gh run view "$RUN_ID" --log > /tmp/workflow.log 2>/dev/null || true
+
+          # Analyze for failure type
+          FAILURE_TYPE="unknown"
+          FAILED_SERVICE=""
+
+          # Check for Go build errors
+          if grep -q "go build" /tmp/workflow.log 2>/dev/null; then
+            if grep -qE "cannot use|undefined:|syntax error|imported and not used" /tmp/workflow.log 2>/dev/null; then
+              FAILURE_TYPE="build_error_go"
+              # Extract service name from path
+              FAILED_SERVICE=$(grep -oE "services/[^/]+/" /tmp/workflow.log | head -1 | cut -d'/' -f2)
+            fi
+          fi
+
+          # Check for Java/Maven build errors
+          if grep -qE "BUILD FAILURE|compilation failure" /tmp/workflow.log 2>/dev/null; then
+            FAILURE_TYPE="build_error_java"
+            FAILED_SERVICE=$(grep -oE "services/[^/]+/" /tmp/workflow.log | head -1 | cut -d'/' -f2)
+          fi
+
+          # Check for deployment errors
+          if grep -qE "CrashLoopBackOff|ImagePullBackOff|rollout.*failed" /tmp/workflow.log 2>/dev/null; then
+            FAILURE_TYPE="deploy_error"
+            FAILED_SERVICE=$(grep -oE "deployment/[^ ]+" /tmp/workflow.log | head -1 | cut -d'/' -f2)
+          fi
+
+          # Use services from input if provided (from auto-trigger), otherwise use auto-detected
+          if [ -n "$INPUT_SERVICES" ]; then
+            FAILED_SERVICE="$INPUT_SERVICES"
+          fi
+
+          echo "failure_type=$FAILURE_TYPE" >> $GITHUB_OUTPUT
+          echo "failed_service=$FAILED_SERVICE" >> $GITHUB_OUTPUT
+          echo "should_triage=true" >> $GITHUB_OUTPUT
+
+          echo "🔍 Failure Type: $FAILURE_TYPE"
+          echo "🔍 Failed Service: $FAILED_SERVICE"
+
+      - name: Summary
+        run: |
+          echo "### 🔍 CI/CD Failure Detected" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Workflow Run**: ${{ steps.analyze.outputs.workflow_run_id }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: \`${{ steps.analyze.outputs.commit_sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: ${{ steps.analyze.outputs.branch }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Failure Type**: ${{ steps.analyze.outputs.failure_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Failed Service**: ${{ steps.analyze.outputs.failed_service }}" >> $GITHUB_STEP_SUMMARY
+
+  triage:
+    name: Auggie Triage
+    needs: detect-failure
+    if: ${{ needs.detect-failure.outputs.should_triage == 'true' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect-failure.outputs.branch }}
+          fetch-depth: 0
+
+      - name: Create fix branch
+        id: branch
+        run: |
+          BRANCH_NAME="auggie/fix-${{ needs.detect-failure.outputs.failed_service }}-${{ needs.detect-failure.outputs.commit_sha }}"
+          BRANCH_NAME="${BRANCH_NAME:0:60}"  # Truncate if too long
+          echo "name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+
+          git checkout -b "$BRANCH_NAME"
+          git push origin "$BRANCH_NAME"
+
+          echo "📌 Created branch: $BRANCH_NAME"
+
+      - name: Download workflow logs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ci-logs
+          gh run view "${{ needs.detect-failure.outputs.workflow_run_id }}" --log > /tmp/ci-logs/full.log 2>/dev/null || true
+
+          # Extract relevant error sections
+          grep -A 20 -B 5 "error\|Error\|ERROR\|FAILED\|failed" /tmp/ci-logs/full.log > /tmp/ci-logs/errors.log 2>/dev/null || true
+
+          echo "📋 Extracted error logs for analysis"
+
+      - name: Write triage instruction
+        env:
+          WORKFLOW_RUN_ID: ${{ needs.detect-failure.outputs.workflow_run_id }}
+          COMMIT_SHA: ${{ needs.detect-failure.outputs.commit_sha }}
+          BRANCH: ${{ needs.detect-failure.outputs.branch }}
+          FAILURE_TYPE: ${{ needs.detect-failure.outputs.failure_type }}
+          FAILED_SERVICE: ${{ needs.detect-failure.outputs.failed_service }}
+          FIX_BRANCH: ${{ steps.branch.outputs.name }}
+        run: |
+          cat > /tmp/auggie-instruction.md << 'INSTRUCTION_EOF'
+          # CI/CD Triage Task
+
+          A CI/CD failure has been detected. Your task is to diagnose the root cause and submit a fix.
+
+          ## Failure Information
+          - **Workflow Run ID**: ${WORKFLOW_RUN_ID}
+          - **Commit SHA**: ${COMMIT_SHA}
+          - **Source Branch**: ${BRANCH}
+          - **Failure Type**: ${FAILURE_TYPE}
+          - **Failed Service**: ${FAILED_SERVICE}
+          - **Fix Branch**: ${FIX_BRANCH}
+
+          ## CI Logs
+          The CI logs have been saved to `/tmp/ci-logs/`. Review them to understand the failure.
+
+          ## Your Tasks
+
+          1. **Analyze the CI logs** in `/tmp/ci-logs/errors.log` to identify the exact error
+          2. **Locate the failing code** in the `services/${FAILED_SERVICE}` directory
+          3. **Diagnose the root cause** - identify what change caused the failure
+          4. **Implement a fix** that resolves the build/deploy error
+          5. **Commit your changes** with a clear message explaining the fix
+          6. **Create a Pull Request** from branch `${FIX_BRANCH}` to `${BRANCH}`
+
+          ## PR Requirements
+          - Title: `fix(${FAILED_SERVICE}): <brief description of fix>`
+          - Description must include:
+            - Root cause analysis
+            - What was changed to fix it
+            - Link to the failed workflow run
+            - Marker: <!-- auggie-triage-fix -->
+
+          ## Important Notes
+          - Focus only on fixing the immediate build/deploy failure
+          - Do not refactor unrelated code
+          - Keep the fix minimal and targeted
+          INSTRUCTION_EOF
+
+          # Substitute environment variables
+          envsubst < /tmp/auggie-instruction.md > /tmp/auggie-instruction-final.md
+          mv /tmp/auggie-instruction-final.md /tmp/auggie-instruction.md
+
+      - name: Run Auggie for triage
+        uses: augmentcode/augment-agent@v0
+        with:
+          augment_session_auth: ${{ secrets.AUGMENT_SESSION_AUTH }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          instruction_file: /tmp/auggie-instruction.md
+
+      - name: Triage summary
+        if: always()
+        run: |
+          echo "### 🤖 Auggie Triage Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Failed Service**: ${{ needs.detect-failure.outputs.failed_service }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Failure Type**: ${{ needs.detect-failure.outputs.failure_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Fix Branch**: ${{ steps.branch.outputs.name }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Check the [Actions log](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details." >> $GITHUB_STEP_SUMMARY

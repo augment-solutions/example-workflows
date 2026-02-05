@@ -1,0 +1,173 @@
+name: Slack Failure Notification
+
+# Unified failure notification for CI Pipeline AND Deploy to Production
+on:
+  workflow_run:
+    workflows: ["CI Pipeline", "Deploy to Production"]
+    types:
+      - completed
+
+jobs:
+  notify:
+    name: Send Slack Notification
+    runs-on: ubuntu-latest
+    # Only notify on failure
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+
+    permissions:
+      actions: read
+
+    steps:
+      - name: Gather failure info
+        id: info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID="${{ github.event.workflow_run.id }}"
+          BRANCH="${{ github.event.workflow_run.head_branch }}"
+          COMMIT_SHA="${{ github.event.workflow_run.head_sha }}"
+          COMMIT_SHORT="${COMMIT_SHA:0:7}"
+          REPO="${{ github.repository }}"
+          WORKFLOW_NAME="${{ github.event.workflow_run.name }}"
+
+          # Determine failure type based on workflow
+          if [ "$WORKFLOW_NAME" == "CI Pipeline" ]; then
+            FAILURE_TYPE="build"
+            HEADER="🚨 CI Pipeline Failed"
+          else
+            FAILURE_TYPE="deploy"
+            HEADER="🚨 Production Deployment Failed"
+          fi
+
+          # Get failed jobs
+          FAILED_JOBS_RAW=$(gh run view "$RUN_ID" -R "$REPO" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | .name' 2>/dev/null || echo "")
+          FAILED_JOBS=$(echo "$FAILED_JOBS_RAW" | head -5 | tr '\n' ', ' | sed 's/, $//' | sed 's/,$//')
+
+          # Extract service names - different approach for CI vs Deploy
+          if [ "$FAILURE_TYPE" == "build" ]; then
+            # CI failures: extract from job names like "Build Docker Images (customer-service, ...)"
+            FAILED_SERVICES=$(echo "$FAILED_JOBS_RAW" | grep -oE '[a-z]+-service' | sort -u | tr '\n' ',' | sed 's/,$//')
+            if [ -z "$FAILED_SERVICES" ]; then
+              FAILED_SERVICES=$(echo "$FAILED_JOBS_RAW" | grep -oE '\([^,)]+' | tr -d '(' | sort -u | tr '\n' ',' | sed 's/,$//')
+            fi
+          else
+            # Deploy failures: download job logs via API and extract failed services + source branch
+            echo "Fetching deploy job logs to extract failed services and source branch..."
+
+            # Get all job IDs for this run
+            ALL_JOBS=$(gh run view "$RUN_ID" -R "$REPO" --json jobs --jq '.jobs[] | "\(.databaseId) \(.name) \(.conclusion)"' 2>/dev/null || echo "")
+            echo "Jobs: $ALL_JOBS"
+
+            # Get the failed job ID for service extraction
+            FAILED_JOB_ID=$(echo "$ALL_JOBS" | grep "failure" | head -1 | awk '{print $1}')
+            echo "Failed job ID: $FAILED_JOB_ID"
+
+            # Get the Validate job ID for source branch extraction (it has the checkout ref)
+            VALIDATE_JOB_ID=$(echo "$ALL_JOBS" | grep -i "validate" | head -1 | awk '{print $1}')
+            echo "Validate job ID: $VALIDATE_JOB_ID"
+
+            # Extract source branch from Validate job logs
+            if [ -n "$VALIDATE_JOB_ID" ]; then
+              gh api "/repos/${REPO}/actions/jobs/${VALIDATE_JOB_ID}/logs" 2>/dev/null > /tmp/validate_logs.txt || true
+              if [ -f /tmp/validate_logs.txt ] && [ -s /tmp/validate_logs.txt ]; then
+                # Look for "ref: branch-name" in checkout step
+                SOURCE_BRANCH=$(grep -oE "ref: [^ ]+" /tmp/validate_logs.txt 2>/dev/null | head -1 | sed 's/ref: //')
+                if [ -n "$SOURCE_BRANCH" ] && [ "$SOURCE_BRANCH" != "main" ]; then
+                  echo "Found source branch from logs: $SOURCE_BRANCH"
+                  BRANCH="$SOURCE_BRANCH"
+                fi
+              fi
+            fi
+
+            # Extract failed services from failed job logs
+            if [ -n "$FAILED_JOB_ID" ]; then
+              gh api "/repos/${REPO}/actions/jobs/${FAILED_JOB_ID}/logs" 2>/dev/null > /tmp/job_logs.txt || true
+
+              if [ -f /tmp/job_logs.txt ] && [ -s /tmp/job_logs.txt ]; then
+                echo "Downloaded $(wc -l < /tmp/job_logs.txt) lines of logs"
+
+                # Look for "Rollout failed for X" pattern - this is the most reliable
+                FAILED_SERVICES=$(grep -oE "Rollout failed for [a-z]+-service" /tmp/job_logs.txt 2>/dev/null | sed 's/Rollout failed for //' | sort -u | tr '\n' ',' | sed 's/,$//')
+
+                # Fallback: look for "Deployment failed for the following services:" section
+                if [ -z "$FAILED_SERVICES" ]; then
+                  FAILED_SERVICES=$(grep -A1 "Deployment failed for the following services" /tmp/job_logs.txt 2>/dev/null | grep -oE '[a-z]+-service' | sort -u | tr '\n' ',' | sed 's/,$//')
+                fi
+
+                echo "Extracted services: $FAILED_SERVICES"
+              else
+                echo "No logs downloaded or empty file"
+              fi
+            fi
+          fi
+
+          [ -z "$FAILED_SERVICES" ] && FAILED_SERVICES="unknown"
+          [ -z "$FAILED_JOBS" ] && FAILED_JOBS="See workflow run for details"
+
+          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+          echo "commit_sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
+          echo "commit_short=$COMMIT_SHORT" >> $GITHUB_OUTPUT
+          echo "failed_jobs=$FAILED_JOBS" >> $GITHUB_OUTPUT
+          echo "failed_services=$FAILED_SERVICES" >> $GITHUB_OUTPUT
+          echo "run_url=https://github.com/${REPO}/actions/runs/${RUN_ID}" >> $GITHUB_OUTPUT
+          echo "failure_type=$FAILURE_TYPE" >> $GITHUB_OUTPUT
+          echo "header=$HEADER" >> $GITHUB_OUTPUT
+          echo "auggie_url=https://github.com/${REPO}/actions/workflows/auggie-triage.yml" >> $GITHUB_OUTPUT
+
+      - name: Send Slack notification
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "${{ steps.info.outputs.header }}",
+                    "emoji": true
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Branch:*\n`${{ steps.info.outputs.branch }}`" },
+                    { "type": "mrkdwn", "text": "*Commit:*\n<https://github.com/${{ github.repository }}/commit/${{ steps.info.outputs.commit_sha }}|${{ steps.info.outputs.commit_short }}>" },
+                    { "type": "mrkdwn", "text": "*Failed Services:*\n`${{ steps.info.outputs.failed_services }}`" },
+                    { "type": "mrkdwn", "text": "*Run ID:*\n<${{ steps.info.outputs.run_url }}|${{ steps.info.outputs.run_id }}>" }
+                  ]
+                },
+                {
+                  "type": "section",
+                  "text": { "type": "mrkdwn", "text": "*Failed Jobs:*\n${{ steps.info.outputs.failed_jobs }}" }
+                },
+                { "type": "divider" },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": { "type": "plain_text", "text": "📋 View Failed Pipeline", "emoji": true },
+                      "url": "${{ steps.info.outputs.run_url }}"
+                    },
+                    {
+                      "type": "button",
+                      "text": { "type": "plain_text", "text": "🤖 Fix with Auggie", "emoji": true },
+                      "style": "primary",
+                      "url": "${{ steps.info.outputs.auggie_url }}"
+                    }
+                  ]
+                },
+                { "type": "divider" },
+                {
+                  "type": "context",
+                  "elements": [
+                    { "type": "mrkdwn", "text": "📝 *To fix:* Click _Fix with Auggie_ → _Run workflow_ → paste: `Run ID: ${{ steps.info.outputs.run_id }}` `Branch: ${{ steps.info.outputs.branch }}` `Services: ${{ steps.info.outputs.failed_services }}`" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ vars.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
